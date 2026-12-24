@@ -1,0 +1,146 @@
+// Poses the Blender rider from the state of the ride. No canned animation: feet are
+// pinned to the board, hips and chest follow the ride, knees and elbows are solved.
+//
+// Local space: +Z the way you travel, +Y up, +X left. The rider stands left foot
+// forward, so their chest faces right (-X) and turning right is their toe side.
+import * as THREE from 'three';
+import { clone } from 'three/addons/utils/SkeletonUtils.js';
+import { clamp, damp, lerp } from './track.js';
+
+const V = (x, y, z) => new THREE.Vector3(x, y, z), Q = () => new THREE.Quaternion(), Y = V(0, 1, 0);
+const mix = (a, b, t) => a.map((x, i) => x + (b[i] - x) * t);
+const DECK = .115, SIDES = ['L', 'R'];
+
+function basis(up, a) {                        // turns the rest pose (up +Y, facing +Z) to face angle a
+  // built from the left-hand side, not the front, so it still works bent double in a tuck
+  const y = up.clone().normalize(), x = facing(a + Math.PI / 2); x.addScaledVector(y, -x.dot(y)).normalize();
+  const z = new THREE.Vector3().crossVectors(x, y);
+  return Q().setFromRotationMatrix(new THREE.Matrix4().makeBasis(x, y, z));
+}
+const facing = a => V(Math.sin(a), 0, Math.cos(a));
+function joint(a, b, l1, l2, pole) {           // knee or elbow position; b is pulled in if out of reach
+  const d = b.clone().sub(a), len = Math.min(d.length(), (l1 + l2) * .998); d.normalize();
+  b.copy(a).addScaledVector(d, len);
+  const along = (l1 * l1 - l2 * l2 + len * len) / (2 * len), h = Math.sqrt(Math.max(0, l1 * l1 - along * along));
+  const side = pole.clone().addScaledVector(d, -pole.dot(d)).normalize();
+  return a.clone().addScaledVector(d, along).addScaledVector(side, h);
+}
+
+// pelvis [x,y,z], torso direction [x,y,z], hip/chest facing (radians, 0 = forwards, - = right), hands [x,y,z]
+const POSES = {
+  ride: { p: [.05, .85, -.03], t: [-.10, 1, .20], hip: -1.15, chest: -.80, L: [.16, .98, .46], R: [-.10, .93, -.50] },
+  push: { p: [.02, .90, .02], t: [-.02, 1, .36], hip: -.35, chest: -.20, L: [.34, .98, .34], R: [-.34, .92, -.26] },
+  tuck: { p: [.05, .64, -.17], t: [-.04, .30, 1], hip: -.62, chest: -.10, L: [.10, .93, -.06], R: [-.08, .93, -.08] },
+  heel: { p: [.30, .56, -.12], t: [-.26, 1, .50], hip: -.15, chest: -.10, L: [.62, .98, .42], R: [-.55, 1.02, .34] },
+  toe: { p: [-.13, .68, -.02], t: [-.34, 1, .30], hip: -1.95, chest: -1.25, L: [.10, 1.28, .66], R: [-.72, .34, -.16] },
+  brake: { p: [.05, .90, -.10], t: [-.05, 1, -.02], hip: -.8, chest: -.5, L: [.46, 1.08, .20], R: [-.44, 1.06, -.10] },
+};
+const blend = (a, b, t) => t <= 0 ? a : Object.fromEntries(Object.keys(a).map(k => [k, Array.isArray(a[k]) ? mix(a[k], b[k], t) : lerp(a[k], b[k], t)]));
+
+// look: { shirt: texture, colours: { helmet, stripe, jeans, wheel, skin }, ghost: true }
+export function makeRider(riderSource, boardSource, look = {}) {
+  const riderModel = clone(riderSource), boardModel = boardSource.clone(true);   // the originals stay in their rest pose
+  const root = new THREE.Group(), body = new THREE.Group(), board = boardModel;
+  root.add(board, body); body.add(riderModel);
+  const ghost = look.ghost && new THREE.MeshStandardMaterial({ color: 0x4fc3f0, emissive: 0x1f8fc8, emissiveIntensity: .6, transparent: true, opacity: .55, roughness: .4 });
+  root.traverse(o => {
+    if (!o.isMesh) return;
+    o.frustumCulled = false; o.castShadow = o.receiveShadow = !ghost;
+    if (ghost) { o.material = ghost; o.renderOrder = 2; return; }
+    const name = o.material.name, col = look.colours?.[name]; o.material = o.material.clone();
+    if (name === 'shirt') { o.material.map = look.shirt; o.material.color.set(0xffffff); } else if (col !== undefined) o.material.color.set(col);
+  });
+
+  const bones = {}, rest = {}; body.updateMatrixWorld(true);
+  riderModel.traverse(o => { if (o.isBone) bones[o.name] = o; });
+  for (const [n, b] of Object.entries(bones)) rest[n] = { q: b.getWorldQuaternion(Q()), p: b.getWorldPosition(V()) };
+  const base = bones.hips.parent.getWorldQuaternion(Q());
+  const seg = (a, b) => rest[b].p.clone().sub(rest[a].p);
+  const len = { thigh: seg('thighL', 'shinL').length(), shin: seg('shinL', 'footL').length(), upper: seg('upperarmL', 'forearmL').length(), fore: seg('forearmL', 'handL').length() };
+
+  bones.neck.position.y -= .022; bones.head.position.y -= .018;
+  const cur = {};                              // current orientation of each bone, relative to rest
+  function put(name, q) {
+    const b = bones[name], parent = b.parent.isBone ? cur[b.parent.name].clone().multiply(rest[b.parent.name].q) : base;
+    cur[name] = q; b.quaternion.copy(parent.clone().invert().multiply(q.clone().multiply(rest[name].q)));
+  }
+  const aim = (from, dir, q0) => Q().setFromUnitVectors(from.clone().normalize().applyQuaternion(q0), dir.clone().normalize()).multiply(q0);
+
+  const s = { yaw: 0, roll: 0, fall: 0, bob: 0 };
+  function update(q, dt, t) {
+    const crash = q.crashed > 0;
+    s.fall = damp(s.fall, crash ? 1 : 0, crash ? 9 : 30, dt);
+    s.yaw = damp(s.yaw, -q.slideDir * q.slide * 1.22 - q.steer * .10, 14, dt);
+    s.roll = damp(s.roll, clamp(q.lean, -1, 1) * lerp(.52, .34, q.slide), 10, dt);
+    s.bob += dt * (3 + q.v * .9);
+
+    let P = blend(blend(blend(POSES.ride, POSES.push, q.push), POSES.brake, q.brake), POSES.tuck, q.tuck);
+    P = blend(P, q.slideDir < 0 ? POSES.heel : POSES.toe, clamp(q.slide * 1.1, 0, 1));
+    const buzz = Math.sin(s.bob) * .004 + Math.sin(s.bob * 2.3) * .003;
+    const crouch = -.09 * Math.abs(q.lean) * (1 - q.slide);
+
+    // board: yaws in a slide, tilts into the turn
+    const tilt = clamp(q.lean, -1, 1) * .16 * (1 - q.slide) + q.slide * q.slideDir * .05;
+    board.rotation.set(0, s.yaw, tilt, 'YXZ'); board.position.set(0, 0, 0);
+    const onDeck = v => v.applyEuler(board.rotation);
+
+    const pelvis = V(...P.p); pelvis.y += buzz + crouch; pelvis.x -= q.lean * .16 * (1 - q.slide);
+    const torso = V(...P.t); torso.x -= q.lean * .22; torso.normalize();
+    const hipQ = basis(Y.clone().lerp(torso, .45), P.hip), chestQ = basis(torso, P.chest);
+    const headUp = Y.clone().lerp(torso, .22), headQ = basis(headUp, -q.lean * .35 - q.slide * q.slideDir * .12);
+
+    bones.hips.position.copy(pelvis);
+    put('hips', hipQ); put('spine', hipQ.clone().slerp(chestQ, .5)); put('chest', chestQ);
+    put('neck', chestQ.clone().slerp(headQ, .5)); put('head', headQ);
+
+    const at = (name, from, q0, p0) => p0.clone().add(rest[name].p.clone().sub(rest[from].p).applyQuaternion(q0));
+    const spineP = at('spine', 'hips', cur.hips, pelvis), chestP = at('chest', 'spine', cur.spine, spineP);
+
+    SIDES.forEach((k, i) => {
+      const front = i === 0;
+      const foot = onDeck(V(front ? .012 : .02, DECK, front ? .255 : -.27));
+      let footYaw = s.yaw + (front ? -.95 : -1.42), lift = 0;
+      if (!front && q.push > .02) {            // back foot kicks the ground
+        const c = t * 5.2, w = q.push; foot.lerp(V(-.24, .02 + Math.max(0, Math.sin(c)) * .16, -.10 + Math.cos(c) * .42), w); footYaw = lerp(footYaw, -.1, w); lift = Math.max(0, -Math.cos(c)) * .5 * w;
+      }
+      if (!front && q.brake > .02) { foot.lerp(V(-.26, .015, .02), q.brake); footYaw = lerp(footYaw, -.05, q.brake); }
+      const footQ = Q().setFromEuler(new THREE.Euler(lift, footYaw, 0, 'YXZ'));
+      const ankle = foot.clone().add(V(0, rest['foot' + k].p.y, 0).applyQuaternion(footQ));
+      const hip = at('thigh' + k, 'hips', cur.hips, pelvis);
+      const pole = facing(lerp(P.hip, footYaw, .6)).multiplyScalar(1).add(facing(0).multiplyScalar(front ? .28 : -.05)).add(V(0, .45, 0));
+      const knee = joint(hip, ankle, len.thigh, len.shin, pole);
+      put('thigh' + k, aim(seg('thigh' + k, 'shin' + k), knee.clone().sub(hip), cur.hips));
+      put('shin' + k, aim(seg('shin' + k, 'foot' + k), ankle.clone().sub(knee), cur['thigh' + k]));
+      put('foot' + k, footQ);
+
+      const hand = V(...P[k]); hand.y += buzz * 2 + crouch; hand.x -= q.lean * .20 * (1 - q.slide);
+      const sh = at('upperarm' + k, 'chest', cur.chest, chestP), out = V(front ? 1 : -1, 0, 0).applyQuaternion(cur.chest);
+      const elbow = joint(sh, hand, len.upper, len.fore, out.multiplyScalar(lerp(.6, 1, q.tuck)).add(V(0, lerp(-.7, .55, q.tuck), 0)).addScaledVector(facing(P.chest), -.35));
+      put('upperarm' + k, aim(seg('upperarm' + k, 'forearm' + k), elbow.clone().sub(sh), cur.chest));
+      put('forearm' + k, aim(seg('forearm' + k, 'hand' + k), hand.clone().sub(elbow), cur['upperarm' + k]));
+      put('hand' + k, cur['forearm' + k].clone());
+    });
+
+    // whole rider leans about the wheels; a crash lays them on the road and lets the board go
+    body.rotation.set(0, 0, s.roll * .55); board.position.x = 0; body.position.set(0, 0, 0);
+    if (s.fall > .01) {
+      body.rotation.set(-1.35 * s.fall, s.fall * .8, .3 * s.fall); body.position.y = .16 * s.fall;
+      board.position.set(-.9 * s.fall, Math.sin(Math.min(1, s.fall) * 3.1) * .5, 1.3 * s.fall); board.rotation.set(s.fall * 2.9, s.fall * 1.4, 0);
+    }
+  }
+  return { root, body, board, update, bones, ghost };
+}
+
+export function shirtTexture(cloth = '#e9e5da', sky = '#e8a33a', sun = '#c9472b', sea = '#1f5d78') {
+  const c = document.createElement('canvas'); c.width = 1024; c.height = 512; const g = c.getContext('2d');
+  g.fillStyle = cloth; g.fillRect(0, 0, 1024, 512);
+  const stamp = (x, y, r) => {                 // sun over waves
+    g.save(); g.beginPath(); g.arc(x, y, r, 0, 7); g.clip();
+    g.fillStyle = sky; g.fillRect(x - r, y - r, 2 * r, 2 * r); g.fillStyle = sun; g.beginPath(); g.arc(x, y - r * .05, r * .52, 0, 7); g.fill();
+    [sea, '#e9e5da', sea].forEach((col, i) => { g.fillStyle = col; g.beginPath(); g.moveTo(x - r, y + r); for (let k = 0; k <= 30; k++) g.lineTo(x - r + k / 15 * r, y + r * (.12 + i * .24) + Math.sin(k * .9 + i * 2) * r * .07); g.lineTo(x + r, y + r); g.fill(); });
+    g.restore(); g.lineWidth = r * .08; g.strokeStyle = '#1b2c3a'; g.beginPath(); g.arc(x, y, r, 0, 7); g.stroke();
+  };
+  stamp(768, 190, 92); stamp(310, 160, 24);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.flipY = false; t.anisotropy = 8;
+  return t;
+}

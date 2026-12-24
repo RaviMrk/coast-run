@@ -1,0 +1,182 @@
+// The road and the land around it. Pure maths, no Three.js, so it can be tested in node.
+//
+// Everything is addressed as (s, d): s = metres along the road, d = metres to the
+// RIGHT of the centre line (negative = left, the sea side). World axes: +Y up,
+// +Z is "forward" at heading 0, so left is +X.
+
+export const LANE = 3.6;        // lane width; the painted edge line sits here
+export const ASPHALT = 4.6;     // half-width of the tarmac
+export const RAIL = 5.9;        // guardrail, left side
+export const BANK = 6.5;        // where the hillside starts, right side
+const DS = 2;
+
+// [length m, radius m (+ right, - left, 0 straight), grade]
+const SEGMENTS = [
+  [170, 0, .06], [90, 90, .08], [60, 0, .08], [110, -80, .08], [80, 0, .09],
+  [70, 55, .08], [50, 0, .08], [90, -60, .08], [150, 0, .105], [80, 48, .08],
+  [50, 0, .07], [95, -50, .08], [130, 0, .10], [130, 110, .09], [60, 0, .08],
+  [75, -45, .07], [80, 0, .08], [70, 45, .08], [160, 0, .10], [100, -90, .08],
+  [90, 0, .08], [90, 70, .07], [170, 0, .05],
+  // past the finish: scenery to look at, and room to roll out
+  [140, -130, .02], [160, 0, .02], [160, 140, .02], [200, 0, .02],
+];
+const AFTER_FINISH = 4;
+
+export function mulberry(seed) {
+  return () => {
+    seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+export const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+export const lerp = (a, b, t) => a + (b - a) * t;
+export const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+export const damp = (a, b, rate, dt) => lerp(a, b, 1 - Math.exp(-rate * dt));
+
+function hash(ix, iz) {
+  let h = Math.imul(ix, 374761393) + Math.imul(iz, 668265263) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+export function noise(x, z) {
+  const ix = Math.floor(x), iz = Math.floor(z);
+  let fx = x - ix, fz = z - iz;
+  fx = fx * fx * (3 - 2 * fx); fz = fz * fz * (3 - 2 * fz);
+  return lerp(lerp(hash(ix, iz), hash(ix + 1, iz), fx),
+    lerp(hash(ix, iz + 1), hash(ix + 1, iz + 1), fx), fz) * 2 - 1;
+}
+export const fbm = (x, z) => noise(x, z) * .55 + noise(x * 2.1 + 9, z * 2.1) * .28 + noise(x * 4.3, z * 4.3 + 5) * .17;
+
+function blur(a, r) {            // moving average, clamped at the ends
+  const n = a.length, sum = new Float64Array(n + 1), out = new Float64Array(n);
+  for (let i = 0; i < n; i++) sum[i + 1] = sum[i] + a[i];
+  for (let i = 0; i < n; i++) {
+    const w = Math.min(r, i, n - 1 - i);
+    out[i] = (sum[i + w + 1] - sum[i - w]) / (2 * w + 1);
+  }
+  return out;
+}
+
+export function buildTrack() {
+  let curv = [], grade = [], bends = [], at = 0;
+  for (const [len, radius, g] of SEGMENTS) {
+    if (radius) bends.push({ start: at, end: at + len, radius: Math.abs(radius), dir: Math.sign(radius) });
+    for (let i = 0; i < len / DS; i++) { curv.push(radius ? 1 / radius : 0); grade.push(g); }
+    at += Math.ceil(len / DS) * DS;
+  }
+  curv = blur(blur(curv, 5), 5);
+  grade = blur(blur(grade, 12), 12);
+  const n = curv.length;
+  const x = new Float64Array(n), y = new Float64Array(n), z = new Float64Array(n), h = new Float64Array(n);
+  for (let i = 1; i < n; i++) {
+    h[i] = h[i - 1] - curv[i - 1] * DS;          // right-hand bends turn the heading negative
+    const m = (h[i] + h[i - 1]) / 2;
+    x[i] = x[i - 1] + Math.sin(m) * DS;
+    z[i] = z[i - 1] + Math.cos(m) * DS;
+    y[i] = y[i - 1] - grade[i - 1] * DS;
+  }
+  const lift = 12 - y[n - 1];
+  for (let i = 0; i < n; i++) y[i] += lift;
+
+  // Near the tarmac, "sideways" is square to the road. Further out it swings round
+  // to a heavily smoothed heading, so the ground on the inside of a tight bend
+  // does not fold over itself (which is how a tree ends up in your lane).
+  const hs = blur(blur(h, 110), 70);
+  const length = (n - 1) * DS;
+  const finish = SEGMENTS.slice(0, -AFTER_FINISH).reduce((a, q) => a + q[0], 0) - 40;
+
+  const sample = (arr, s) => {
+    const f = clamp(s / DS, 0, n - 1.001), i = Math.floor(f);
+    return lerp(arr[i], arr[i + 1], f - i);
+  };
+  const heading = s => sample(h, s);
+  const curvature = s => sample(curv, s);        // + = bends right
+  const gradeAt = s => sample(grade, s);
+  const roadY = s => sample(y, s);
+
+  const D0 = 8, D1 = 24;
+  function plan(s, d) {                          // world x,z of (s,d)
+    const a = heading(s), e = Math.abs(d), sg = Math.sign(d);
+    let far = 0;                                 // metres walked along the smoothed direction
+    if (e > D0) {
+      const w = D1 - D0, t = Math.min(1, (e - D0) / w);
+      far = w * (t * t * t - t * t * t * t / 2) + Math.max(0, e - D1);
+    }
+    const near = (e - far) * sg, b = far ? sample(hs, s) : 0;
+    far *= sg;
+    return [sample(x, s) - Math.cos(a) * near - Math.cos(b) * far,
+      sample(z, s) + Math.sin(a) * near + Math.sin(b) * far];
+  }
+
+  // true distance from any world point to the nearest bit of centre line
+  function clearance(px, pz, s) {
+    let best = 1e9;
+    const i0 = Math.max(0, Math.floor((s - 260) / DS)), i1 = Math.min(n - 1, Math.ceil((s + 260) / DS));
+    for (let i = i0; i <= i1; i++) best = Math.min(best, (x[i] - px) ** 2 + (z[i] - pz) ** 2);
+    return Math.sqrt(best);
+  }
+
+  function landY(s, d) {                         // ground height, road bed included
+    const y0 = roadY(s), a = Math.abs(d);
+    if (a <= ASPHALT) return y0 - .12;
+    const [wx, wz] = plan(s, d);
+    if (d < 0) {                                 // sea side: verge, then the cliff
+      const t = Math.max(0, a - 8);
+      const verge = y0 - .04 - .05 * (a - ASPHALT) + .06 * noise(wx, wz);
+      const rough = fbm(wx * .035, wz * .035) * 13 * smooth(0, 30, t);
+      return Math.max(-9, verge - t * .92 - 2.5 * smooth(0, 6, t) + rough);
+    }
+    const t = Math.max(0, a - BANK);             // hill side: a cut bank, then the slope
+    const bank = 2.2 + 6.5 * smooth(-.35, .6, noise(s * .017, 3.1));
+    const craggy = fbm(wx * .16, wz * .16) * 1.7 * smooth(.6, 4, t);
+    return y0 - .06 + .05 * noise(wx, wz) + bank * smooth(0, 5, t) + craggy
+      + Math.max(0, t - 3) * .5 + fbm(wx * .02, wz * .02) * 16 * smooth(5, 50, t);
+  }
+  const point = (s, d) => { const [px, pz] = plan(s, d); return [px, landY(s, d), pz]; };
+
+  return { DS, n, length, finish, start: 24, bends, heading, curvature, grade: gradeAt, roadY, plan, landY, point, clearance };
+}
+
+// Where every solid thing goes. Placement is in (s, d), and nothing here may ever
+// land on the tarmac: test/game.test.mjs checks it.
+export function placeProps(track, seed = 7) {
+  const r = mulberry(seed), range = (a, b) => a + r() * (b - a);
+  const out = { oaks: [], rocks: [], grass: [], poles: [], signs: [], posts: [] };
+  const item = (s, d, scale, extra) => ({ s, d, scale, yaw: r() * Math.PI * 2, ...extra });
+
+  for (let s = 6; s < track.length - 6; s += 11) {
+    if (r() < .62) out.oaks.push(item(s + range(-5, 5), range(15, 75), range(.75, 1.35), { kind: r() < .5 ? 0 : 1 }));
+    if (r() < .30) out.oaks.push(item(s + range(-5, 5), range(75, 170), range(1, 1.6), { kind: r() < .5 ? 0 : 1 }));
+    if (r() < .13) out.oaks.push(item(s + range(-5, 5), -range(14, 34), range(.6, .95), { kind: r() < .5 ? 0 : 1 }));
+  }
+  for (let s = 2; s < track.length - 6; s += 3.2) {
+    if (r() < .55) out.rocks.push(item(s, range(8.2, 13), range(.5, 2.0), { kind: r() < .5 ? 0 : 1 }));
+    if (r() < .25) out.rocks.push(item(s, range(13, 60), range(.8, 3.2), { kind: r() < .5 ? 0 : 1 }));
+    if (r() < .22) out.rocks.push(item(s, -range(9, 30), range(.5, 2.2), { kind: r() < .5 ? 0 : 1 }));
+  }
+  for (let s = 0; s < track.length - 4; s += .24) {
+    const u = r();
+    const d = u < .34 ? -range(5.1, 8.5) : u < .5 ? -range(8.5, 26) : u < .78 ? range(5.3, 8.5) : range(8.5, 40);
+    out.grass.push(item(s, d, range(.6, 1.35)));
+  }
+  for (let s = 10; s < track.length - 10; s += 44) out.poles.push({ s, d: 9.4, scale: 1, yaw: 0 });
+  for (let s = 0; s < track.length - 4; s += 4) out.posts.push({ s, d: -RAIL - .12, scale: 1, yaw: 0 });
+  for (const b of track.bends) {
+    if (b.start > track.finish) continue;
+    if (b.radius <= 60) {
+      out.signs.push({ s: b.start - 62, d: 6.1, type: b.dir > 0 ? 'right' : 'left' });
+      out.signs.push({ s: b.start - 40, d: 6.1, type: 'speed' });
+      for (let k = 0; k < 4; k++) {
+        const s = b.start + 8 + k * (b.end - b.start - 16) / 3;
+        out.signs.push({ s, d: b.dir > 0 ? -6.5 : 6.2, type: b.dir > 0 ? 'chevR' : 'chevL' });
+      }
+    }
+  }
+  // Belt and braces: measure in the real world, not just in (s, d).
+  const clear = (p, gap) => track.clearance(...track.plan(p.s, p.d), p.s) > ASPHALT + gap;
+  out.oaks = out.oaks.filter(p => clear(p, 5));
+  out.rocks = out.rocks.filter(p => clear(p, 1.2 + p.scale));
+  return out;
+}

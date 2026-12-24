@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Coast Run</title>
+<link rel="icon" href="data:,">
+<meta name="theme-color" content="#14110d">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<script type="importmap">{"imports":{"three":"./vendor/three/build/three.module.js","three/addons/":"./vendor/three/addons/"}}</script>
+<style>
+  * { box-sizing: border-box; margin: 0 }
+  html, body { height: 100%; overflow: hidden; background: #14110d; color: #fff; font: 500 16px/1.4 "Avenir Next", Avenir, "Segoe UI", system-ui, sans-serif }
+  #view { position: fixed; inset: 0; width: 100%; height: 100%; display: block }
+  .hud { position: fixed; pointer-events: none; font-variant-numeric: tabular-nums; text-shadow: 0 1px 10px rgba(0,0,0,.55) }
+  .hud[hidden] { display: none !important }
+  #speed { left: 28px; bottom: 20px } #mph { font-size: 64px; font-weight: 700; line-height: 1; letter-spacing: -.03em } #speed small { font-size: 16px; margin-left: 6px }
+  #points { right: 28px; bottom: 74px; text-align: right } #score { font-size: 32px; font-weight: 700; line-height: 1.1 }
+  #run { color: #ffc56b; min-height: 1.4em; font-weight: 600 }
+  #race { left: 28px; top: 18px } #place { font-size: 46px; font-weight: 700; line-height: 1.05; letter-spacing: -.02em } #race small { font-size: 18px }
+  #time { font-size: 22px; font-weight: 600 } #split { display: inline-block; margin-top: 6px; padding: 1px 9px; border-radius: 5px; background: rgba(20,15,9,.6); font-size: 17px; font-weight: 600 } #split:empty { display: none } #split.up { color: #8fe39a } #split.down { color: #ff9d86 }
+  #combo { margin-bottom: 8px } #combo[hidden] { display: none } #mult { font-size: 54px; line-height: 1; letter-spacing: -.03em; color: #ffc56b } #pot { font-size: 24px; font-weight: 600; margin-left: 10px }
+  .hud i { display: block; height: 5px; border-radius: 3px; background: rgba(255,255,255,.25); overflow: hidden } .hud i i { background: #ffc56b; transform-origin: left } #combo i i { transform-origin: right }
+  #draft { left: 50%; bottom: 34px; width: 150px; margin-left: -75px; text-align: center; opacity: 0; transition: opacity .15s } #draft i i { background: #9fe8ff }
+  #map { right: 16px; top: 12px; width: 105px; height: 140px }
+  #msg { left: 0; right: 0; top: 17%; text-align: center; opacity: 0; transition: opacity .18s } #msg.on { opacity: 1 }
+  #msg b { display: block; font-size: 34px; font-weight: 700; line-height: 1.15 } #msg span { font-size: 18px }
+  #panel { position: fixed; inset: 0; display: flex; flex-direction: column; justify-content: flex-end; padding: 0 8vw 9vh; cursor: pointer; background: linear-gradient(0deg, rgba(20,15,9,.86), rgba(20,15,9,.25) 62%, rgba(20,15,9,0)) }
+  #panel[hidden] { display: none }
+  #panel h1 { font-size: clamp(48px, 9vw, 112px); font-weight: 700; line-height: .95; letter-spacing: -.035em; margin-bottom: 20px }
+  #keys { display: flex; flex-wrap: wrap; gap: 8px 26px; margin-bottom: 22px } #keys[hidden] { display: none }
+  kbd { font: inherit; font-weight: 700; display: inline-block; min-width: 28px; text-align: center; padding: 1px 8px; margin-right: 7px; border-radius: 5px; background: rgba(255,255,255,.18) }
+  #pgo { font-size: 20px; font-weight: 600; color: #ffc56b }
+  #pbody dl { display: grid; grid-template-columns: auto auto; justify-content: start; gap: 4px 28px; font-size: 19px; font-variant-numeric: tabular-nums } #pbody dd { font-weight: 700; text-align: right } #pbody p { margin: 12px 0 18px }
+  .bykey, .bytouch { display: flex; flex-wrap: wrap; gap: 8px 26px } .bytouch, #pads, #pause { display: none } #pbody p { line-height: 1.5 }
+  #menu { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 14px } #menu[hidden] { display: none } body:not(.touch) #menu { display: none }
+  button { font: inherit; color: inherit; border: 0; background: none; -webkit-tap-highlight-color: transparent; touch-action: none }
+  #menu button { padding: 12px 20px; border-radius: 10px; background: rgba(255,255,255,.18); font-weight: 600 } #menu #bresume { background: #ffc56b; color: #1b140a }
+
+  /* Phones. Right-hand buttons stay above the bottom corner: the host's badge lives there and a stray tap on it leaves the game. */
+  .touch, .touch body { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; overscroll-behavior: none }
+  .touch { --l: max(16px, env(safe-area-inset-left)); --r: max(16px, env(safe-area-inset-right)); --t: max(12px, env(safe-area-inset-top)); --b: max(18px, env(safe-area-inset-bottom)); touch-action: none }
+  .touch .bykey { display: none } .touch .bytouch { display: flex }
+  .touch #pads:not([hidden]) { display: block } .touch #pause:not([hidden]) { display: grid }
+  #pause { position: fixed; top: var(--t); right: var(--r); width: 46px; height: 46px; border-radius: 12px; place-items: center; background: rgba(20,15,9,.42) }
+  #pause::before { content: ""; width: 14px; height: 16px; border: solid #fff; border-width: 0 5px }
+  #pads div { position: fixed; display: flex; gap: 10px } #pads button { display: grid; place-items: center; border-radius: 20px; background: rgba(20,15,9,.40); box-shadow: inset 0 0 0 2px rgba(255,255,255,.42); font-weight: 700; font-size: 17px }
+  #pads button.held { background: rgba(255,197,107,.88); color: #1b140a; box-shadow: none }
+  #pads svg { width: 30px; height: 30px; fill: none; stroke: currentColor; stroke-width: 3.4; stroke-linecap: round; stroke-linejoin: round }
+  #steer { left: var(--l); bottom: calc(var(--b) + 8px) } #steer button { width: 82px; height: 92px }
+  #acts { right: var(--r); bottom: calc(var(--b) + 52px); align-items: flex-end } #acts button { width: 78px; height: 78px } #acts #bslide { width: 96px; height: 96px; font-size: 20px } #acts #bbrake { width: 62px; height: 54px; font-size: 14px }
+  .touch #race { left: var(--l); top: var(--t) } .touch #place { font-size: 36px }
+  .touch #speed { left: 0; right: 0; bottom: var(--b); text-align: center } .touch #mph { font-size: 44px }
+  .touch #draft { bottom: calc(var(--b) + 54px) }
+  .touch #map { top: calc(var(--t) + 52px); right: calc(var(--r) - 8px); width: 72px; height: 96px }
+  .touch #points { top: var(--t); bottom: auto; right: calc(var(--r) + 60px); display: flex; flex-direction: column-reverse } .touch #score { font-size: 26px } .touch #combo { margin: 4px 0 0 } .touch #mult { font-size: 38px } .touch #pot { font-size: 19px }
+  .touch #msg b { font-size: 26px } .touch #msg span { font-size: 16px } .touch #panel { padding: 0 calc(var(--r) + 12px) calc(var(--b) + 52px) calc(var(--l) + 12px) }
+  @media (orientation: portrait) {
+    .touch #msg { top: 25% } .touch #speed { bottom: calc(var(--b) + 172px) } .touch #draft { bottom: calc(var(--b) + 226px) }
+    .touch #steer button { width: 72px; height: 88px } .touch #acts { gap: 8px; flex-wrap: wrap-reverse; justify-content: flex-end; width: 170px } .touch #acts #bbrake { order: 3 } .touch #acts button { width: 70px; height: 70px } .touch #acts #bslide { width: 90px; height: 90px }
+  }
+  @media (orientation: landscape) and (max-height: 480px) { .touch #panel h1 { font-size: 52px; margin-bottom: 10px } .touch #pbody dl { grid-template-columns: repeat(4, auto); font-size: 16px; gap: 2px 22px } .touch #pbody p { margin: 6px 0 10px } .touch #msg { top: 15% } .touch .turn { display: none } }
+  #loading { position: fixed; inset: 0; display: grid; place-items: center; padding: 24px; text-align: center; background: #14110d; font-size: 20px }
+  @media (max-width: 600px) { #mph { font-size: 48px } #score { font-size: 24px } #speed { left: 16px } #points { right: 16px } #race { left: 16px } #place { font-size: 36px } #mult { font-size: 40px } #msg b { font-size: 26px } }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<div class="hud" id="race"><div><span id="place">1st</span> <small id="of"></small></div><div id="time">0:00.0</div><div id="split"></div></div>
+<div class="hud" id="draft"><b>Slipstream</b><i><i id="charge"></i></i></div>
+<canvas class="hud" id="map" width="120" height="160"></canvas>
+<div class="hud" id="msg" aria-live="polite"><b></b><span></span></div>
+<div class="hud" id="speed"><span id="mph">0</span><small>mph</small></div>
+<div class="hud" id="points"><div id="combo" hidden><b id="mult"></b><span id="pot"></span><i><i id="fuse"></i></i></div><div id="run"></div><div id="score">0</div></div>
+<button id="pause" aria-label="Pause" hidden></button>
+<div id="pads" hidden>
+  <div id="steer"><button data-key="l" id="bleft" aria-label="Steer left"><svg viewBox="0 0 24 24"><path d="M15 4 7 12l8 8"/></svg></button><button data-key="r" id="bright" aria-label="Steer right"><svg viewBox="0 0 24 24"><path d="m9 4 8 8-8 8"/></svg></button></div>
+  <div id="acts"><button data-key="d" id="bbrake">Brake</button><button data-key="u" id="btuck">Tuck</button><button data-key="s" id="bslide">Slide</button></div>
+</div>
+<section id="panel">
+  <h1 id="ptitle">Coast Run</h1>
+  <div id="pbody"></div>
+  <div id="keys"><div class="bytouch"><span>Arrows steer</span><span>Tuck for speed</span><span>Slide round sharp bends</span><span class="turn">Turn your phone sideways for a wider view</span></div><div class="bykey">
+    <span><kbd>←</kbd><kbd>→</kbd>steer</span><span><kbd>↑</kbd>push, then tuck</span><span><kbd>↓</kbd>foot brake</span>
+    <span><kbd>space</kbd>slide</span><span><kbd>R</kbd>restart</span><span><kbd>P</kbd>pause</span><span><kbd>G</kbd>ghost</span><span><kbd>M</kbd>sound</span>
+  </div></div>
+  <div id="menu" hidden><button id="bresume">Carry on</button><button id="brestart">Restart</button><button id="bghost">Ghost: on</button><button id="bsound">Sound: on</button></div>
+  <div id="pgo">Press any key to ride</div>
+</section>
+<div id="loading">Loading the coast…</div>
+<script>addEventListener('error', e => { const l = document.getElementById('loading'); if (l) l.textContent = 'The game could not start. Check your connection and reload, or try an up-to-date Safari or Chrome. (' + (e.message || 'a file failed to load') + ')'; }, true);</script>
+<script type="module" src="src/main.js"></script>
+</body>
+</html>

@@ -1,0 +1,272 @@
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { buildTrack, placeProps, clamp, damp, lerp, mulberry } from './track.js';
+import { newRide, stepTraffic, autopilot, multiplier, COMBO } from './physics.js';
+import { makeRivals, stepRace, place as placeOf } from './race.js';
+import { recorder, ghostAt, ghostTime, valid } from './ghost.js';
+import { buildWorld, makeCar } from './world.js';
+import { makeRider, shirtTexture } from './rider.js';
+import { makeAudio } from './audio.js';
+import { makeTouch } from './touch.js';
+
+const $ = id => document.getElementById(id), AUTO = new URLSearchParams(location.search).has('auto');
+const DT = 1 / 120, MPH = 2.237;
+
+const renderer = new THREE.WebGLRenderer({ canvas: $('view'), powerPreference: 'high-performance' });
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = .82;
+const LITE = matchMedia('(hover: none) and (pointer: coarse)').matches;   // phones and tablets: lighter picture
+let ratio = Math.min(devicePixelRatio, 1.5);
+
+const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(62, 1, .1, 6000);
+const load = n => new GLTFLoader().loadAsync(`assets/${n}.glb`).then(g => g.scene);
+const names = ['rider', 'board', 'wagon', 'oaks', 'rocks'];
+const models = Object.fromEntries((await Promise.all(names.map(load))).map((m, i) => [names[i], m]));
+
+performance.mark('models');
+const track = buildTrack(), world = buildWorld(scene, renderer, track, placeProps(track), models, LITE);
+const rider = makeRider(models.rider, models.board, { shirt: shirtTexture() }); scene.add(rider.root);
+const KIT = [                                  // same order as NAMES in race.js
+  { shirt: shirtTexture('#a8402a', '#f0d9a8', '#8a2a1c', '#5a1c14'), colours: { helmet: 0x1c1c20, stripe: 0xe8a33a, jeans: 0x2e2a26, wheel: 0xe8a33a, skin: 0x5a3422 } },
+  { shirt: shirtTexture('#2f6f7a', '#f2e6c8', '#e07a3a', '#123f48'), colours: { helmet: 0xe9e5da, stripe: 0x2f6f7a, jeans: 0x6b5a44, wheel: 0xe9e5da, skin: 0xb57f5e } },
+  { shirt: shirtTexture('#26262b', '#d8d2c4', '#d63f6a', '#3a3a44'), colours: { helmet: 0xd63f6a, stripe: 0x26262b, jeans: 0x3d4450, wheel: 0xd63f6a, skin: 0x8a5a3e } },
+  { shirt: shirtTexture('#d9a32c', '#26455a', '#f2e6c8', '#17303f'), colours: { helmet: 0x26455a, stripe: 0xd9a32c, jeans: 0x1f2a3a, wheel: 0x3a7ad0, skin: 0xc08a68 } },
+  { shirt: shirtTexture('#4c6b3a', '#efe2bd', '#c9472b', '#2b3f20'), colours: { helmet: 0x4c6b3a, stripe: 0xefe2bd, jeans: 0x4a3a2c, wheel: 0xc9472b, skin: 0x6b4430 } },
+];
+const rivalBodies = KIT.map(k => makeRider(models.rider, models.board, k)), ghostBody = makeRider(models.rider, models.board, { ghost: true });
+for (const k of KIT) renderer.initTexture(k.shirt);   // upload now, not mid-race
+for (const b of [...rivalBodies, ghostBody]) scene.add(b.root);
+renderer.compile(scene, camera);
+for (const b of [...rivalBodies, ghostBody]) b.root.visible = false;
+const audio = makeAudio();
+
+// ---------------------------------------------------------------- picture: glow, speed blur, tone
+const composer = new EffectComposer(renderer, new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: LITE ? 2 : 4 }));
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), .22, .7, 1.1); composer.addPass(bloom);
+const blurPass = new ShaderPass({
+  uniforms: { tDiffuse: { value: null }, amount: { value: 0 }, aspect: { value: 1 } },
+  vertexShader: 'varying vec2 u; void main(){ u = uv; gl_Position = vec4(position.xy, 0., 1.); }',
+  fragmentShader: `varying vec2 u; uniform sampler2D tDiffuse; uniform float amount, aspect;
+    void main(){ vec2 c = vec2(.5,.56), d = u - c; float r = length(d * vec2(aspect, 1.));
+      float keep = smoothstep(.10, .34, length((u - vec2(.5,.33)) * vec2(aspect, .75)));   // rider stays sharp
+      float k = amount * smoothstep(.16, .9, r) * keep; vec3 s = vec3(0.);
+      for (int i = 0; i < 8; i++) s += min(texture2D(tDiffuse, u - d * k * (float(i) / 7.)).rgb, vec3(12.));
+      gl_FragColor = vec4(s / 8. * (1. - .32 * smoothstep(.45, 1.15, r)), 1.); }`,
+});
+composer.addPass(blurPass); composer.addPass(new OutputPass());
+function resize() {
+  const w = innerWidth, h = innerHeight; renderer.setPixelRatio(ratio); renderer.setSize(w, h, false); composer.setPixelRatio(ratio); composer.setSize(w, h);
+  camera.aspect = w / h; camera.updateProjectionMatrix(); blurPass.uniforms.aspect.value = w / h;
+}
+addEventListener('resize', resize); resize();
+
+// ---------------------------------------------------------------- slide smoke
+const puffs = [], puffTex = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 64; const g = c.getContext('2d'), r = g.createRadialGradient(32, 32, 2, 32, 32, 31);
+  r.addColorStop(0, 'rgba(255,246,232,.55)'); r.addColorStop(1, 'rgba(255,246,232,0)'); g.fillStyle = r; g.fillRect(0, 0, 64, 64); return new THREE.CanvasTexture(c);
+})();
+for (let i = 0; i < 80; i++) { const p = new THREE.Sprite(new THREE.SpriteMaterial({ map: puffTex, transparent: true, depthWrite: false, opacity: 0 })); p.visible = false; p.life = 0; scene.add(p); puffs.push(p); }
+let puffAt = 0;
+function smoke(q, body, dt) {                  // body remembers how much smoke it still owes
+  body.debt = (body.debt ?? 0) + (q.slide > .4 && !q.crashed ? q.v * 1.7 : q.offRoad || q.crashed > .5 ? q.v * 1.2 : 0) * dt;
+  while (body.debt > 1) {
+    body.debt--; const p = puffs[puffAt = (puffAt + 1) % puffs.length];
+    p.position.copy(body.root.position).add(new THREE.Vector3((Math.random() - .5) * .8, .06, (Math.random() - .5) * .8)); p.life = 1; p.visible = true;
+    p.material.color.set(q.offRoad ? 0xb08f66 : 0xd8d2c8);
+  }
+}
+function fadeSmoke(dt) {
+  for (const p of puffs) if (p.life > 0) { p.life -= dt * 1.7; p.position.y += dt * .5; p.scale.setScalar(.35 + (1 - p.life) * 1.5); p.material.opacity = Math.max(0, p.life) * .42; p.visible = p.life > 0; }
+}
+
+// ---------------------------------------------------------------- input
+const keys = new Set(), MAP = { ArrowLeft: 'l', KeyA: 'l', ArrowRight: 'r', KeyD: 'r', ArrowUp: 'u', KeyW: 'u', ArrowDown: 'd', KeyS: 'd', Space: 's' };
+addEventListener('keydown', e => {
+  if (e.metaKey || e.ctrlKey) return;
+  const k = MAP[e.code];
+  if (k) { keys.add(k); e.preventDefault(); }
+  if (e.repeat) return;
+  audio.start(); if (k) touch.hide();
+  if (e.code === 'KeyM') say(audio.toggle() ? 'Sound off' : 'Sound on');
+  else if (e.code === 'KeyG') toggleGhost();
+  else if (e.code === 'KeyR') restart();
+  else if (mode === 'title') begin();
+  else if (mode === 'done' && (e.code === 'Space' || e.code === 'Enter') && doneFor > .8) restart();
+  else if (e.code === 'KeyP' || e.code === 'Escape') pause(mode === 'ride');
+});
+addEventListener('keyup', e => keys.delete(MAP[e.code]));
+const away = () => { keys.clear(); touch.clear(); if (!AUTO) pause(true); };
+addEventListener('blur', away); document.addEventListener('visibilitychange', () => { if (document.hidden) away(); });
+const touch = makeTouch(() => panel());
+const pressed = k => keys.has(k) || touch.has(k);
+function pause(on) { if (on ? mode === 'ride' : mode === 'paused') { mode = on ? 'paused' : 'ride'; touch.clear(); panel(); } }
+function toggleGhost() { ghostOn = !ghostOn; say(!ghost ? 'Finish a run to get a ghost' : ghostOn ? 'Ghost on' : 'Ghost off'); }
+$('pause').addEventListener('click', () => { audio.start(); pause(true); });
+$('menu').addEventListener('click', e => {      // buttons on the pause screen, for phones
+  const b = e.target.closest('button'); if (!b) return; e.stopPropagation(); audio.start();
+  if (b.id === 'bresume') pause(false);
+  if (b.id === 'brestart') restart();
+  if (b.id === 'bsound') b.textContent = audio.toggle() ? 'Sound: off' : 'Sound: on';
+  if (b.id === 'bghost') { toggleGhost(); b.textContent = ghostOn ? 'Ghost: on' : 'Ghost: off'; }
+});
+$('panel').addEventListener('click', () => { audio.start(); if (mode === 'title') begin(); else if (mode === 'paused') pause(false); else if (mode === 'done' && doneFor > 1.2) restart(); });
+
+// ---------------------------------------------------------------- game state
+let q = newRide(track), cars = [], rand = mulberry(AUTO ? 1 : Date.now()), mode = 'title', clock = 0, acc = 0, doneFor = 0, shake = 0, warned = -1;
+const carMeshes = new Map();
+const store = { get: k => { try { return JSON.parse(localStorage.getItem(k)) } catch { return null } }, set: (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); return true } catch { return false } } };
+const BEST = 'coast-run-best-v2', GHOST = 'coast-run-ghost-v1';   // v2: combos changed what a score means
+let rivals = makeRivals(track, rand), rec = recorder(), ghostOn = true, ghost = AUTO ? null : store.get(GHOST);
+if (!valid(ghost)) ghost = null;
+function begin() { mode = 'ride'; panel(); say(touch.on ? 'Hold Tuck to go faster' : 'Hold ↑ to push, then tuck', 2.6, ghost && ghostOn ? `Ghost to beat: ${clockText(ghost.time)}` : ''); }
+function restart() { if (nextGhost) { ghost = nextGhost; nextGhost = null; } q = newRide(track); rivals = makeRivals(track, rand); rec = recorder(); cars.length = 0; for (const m of carMeshes.values()) scene.remove(m); carMeshes.clear(); warned = -1; doneFor = 0; snap = true; begin(); }
+
+let msgLeft = 0;
+function say(text, secs = 1.5, sub = '') { $('msg').firstElementChild.textContent = text; $('msg').lastElementChild.textContent = sub; $('msg').classList.add('on'); msgLeft = secs; }
+function panel(html) {
+  $('panel').hidden = mode === 'ride'; for (const e of document.querySelectorAll('.hud')) e.hidden = mode !== 'ride';
+  $('ptitle').textContent = mode === 'title' ? 'Coast Run' : mode === 'paused' ? 'Paused' : 'Finished';
+  if (html !== undefined || mode !== 'done') $('pbody').innerHTML = html ?? '';
+  $('keys').hidden = mode === 'done'; $('menu').hidden = mode !== 'paused'; $('pads').hidden = $('pause').hidden = mode !== 'ride';
+  if (touch.on) $('pgo').textContent = mode === 'title' ? 'Tap to ride' : mode === 'paused' ? '' : 'Tap to ride again';
+  else $('pgo').textContent = mode === 'title' ? 'Press any key to ride' : mode === 'paused' ? 'Press P to carry on' : 'Press Space to ride again';
+}
+const clockText = t => `${Math.floor(t / 60)}:${(t % 60).toFixed(1).padStart(4, '0')}`;
+
+const ordinal = n => n + (['th', 'st', 'nd', 'rd'][n] ?? 'th');
+const pot = pts => `+${pts}${q.chain > 1 ? `   ×${multiplier(q)}` : ''}`;
+function onEvent(e) {
+  if (e.type === 'slide') say(`Slide ${Math.round(e.metres)} m`, 1.3, pot(e.pts));
+  if (e.type === 'near') say('Close one', 1.2, pot(e.pts));
+  if (e.type === 'pass') say(`Passed ${e.name}`, 1.3, pot(e.pts));
+  if (e.type === 'passed') say(`${e.name} got past`, 1.2);
+  if (e.type === 'sling') { say('Slingshot', 1.1); audio.whoosh(); }
+  if (e.type === 'bank' && e.mult > 1) say(`+${e.pts.toLocaleString()}`, 1.4, `×${e.mult} combo landed`);
+  if (e.type === 'bump') { shake = Math.max(shake, .3); audio.thump(); }
+  if (e.type === 'scrape') { shake = .35; audio.thump(); }
+  if (e.type === 'crash') { shake = 1; audio.thump(); say({ car: 'Hit a car', rail: 'Into the rail', bank: 'Into the bank' }[e.into], 1.8, e.lost ? `Combo lost: ${e.lost.toLocaleString()}` : '−200'); }
+  if (e.type === 'finish') finish();
+}
+function finish() {
+  const old = AUTO ? null : store.get(BEST), best = !old || q.score > old.score, fastest = !ghost || q.time < ghost.time, gap = ghost ? q.time - ghost.time : 0;
+  let saved = false;
+  if (!AUTO) {
+    if (best) store.set(BEST, { score: q.score, time: q.time });
+    if (fastest) saved = store.set(GHOST, rec.done(q));
+  }
+  mode = 'done'; msgLeft = 0;
+  const row = (k, v) => `<dt>${k}</dt><dd>${v}</dd>`;
+  panel(`<dl>${row('Place', `${ordinal(placeOf(q, rivals))} of ${rivals.length + 1}`)}${row('Score', q.score.toLocaleString())}${row('Time', clockText(q.time))}${row('Best combo', `×${q.bestChain}`)}${row('Longest slide', `${Math.round(q.best)} m`)}${row('Top speed', `${Math.round(q.topSpeed * MPH)} mph`)}${row('Crashes', q.crashes)}</dl><p>${best ? 'Your best score yet' : `Best score ${old.score.toLocaleString()}`}<br>${fastest ? (saved ? 'Your fastest run: it rides as your ghost next time' : 'Your fastest run') : `${gap.toFixed(1)} s behind your ghost`}</p>`);
+  if (fastest && !AUTO) nextGhost = rec.done(q);
+}
+let nextGhost = null;
+
+function tick(dt) {                            // one physics step
+  const input = AUTO ? autopilot(q, track, cars, [q, ...rivals]) : { steer: (pressed('r') ? 1 : 0) - (pressed('l') ? 1 : 0), up: pressed('u') || (touch.on && q.v < 7 && !pressed('d')), down: pressed('d'), slide: pressed('s') };   // on a phone the rider pushes off alone
+  stepTraffic(cars, q, dt, track, rand);
+  if (!q.finished) rec.add(q);
+  stepRace(q, rivals, input, dt, track, cars).forEach(onEvent);
+  track.bends.forEach((b, i) => { if (i > warned && b.radius <= 60 && b.start < track.finish && b.start - q.s < 58 && b.start > q.s) { warned = i; say('Sharp bend', 1.8, `${b.dir > 0 ? '→' : '←'}  ${touch.on ? 'hold Slide' : 'space to slide'}`); } });
+}
+
+// ---------------------------------------------------------------- drawing
+const fwd = new THREE.Vector3(), upV = new THREE.Vector3(), side = new THREE.Vector3(), mat = new THREE.Matrix4();
+function place(o, s, d, turn) {                // stand something on the road at (s, d), turned from the road's direction
+  const [x, z] = track.plan(s, d), h = track.heading(s), g = track.grade(s);
+  o.position.set(x, track.roadY(s) - .0022 * d * d, z);
+  fwd.set(Math.sin(h), -g, Math.cos(h)).normalize(); side.crossVectors(upV.set(0, 1, 0), fwd).normalize(); upV.crossVectors(fwd, side);
+  o.quaternion.setFromRotationMatrix(mat.makeBasis(side, upV, fwd)); if (turn) o.rotateY(turn);
+}
+const camPos = new THREE.Vector3(), look = new THREE.Vector3(), want = new THREE.Vector3(), wantLook = new THREE.Vector3();
+let snap = true, camYaw = 0, fov = 62; const G = {};
+function draw(dt) {
+  place(rider.root, q.s, q.d, -q.psi); rider.update(q, dt, clock);
+  rivals.forEach((r, i) => {                   // only pose the ones you could see
+    const b = rivalBodies[i], gap = r.s - q.s; b.root.visible = mode !== 'title' && gap > -14 && gap < 240;
+    if (!b.root.visible) return;
+    place(b.root, r.s, r.d, -r.psi); b.update(r, dt, clock + i * 1.7); smoke(r, b, dt);
+    const near = gap < 45; if (b.near !== near) { b.near = near; b.root.traverse(o => { if (o.isMesh) o.castShadow = near; }); }
+  });
+  ghostBody.root.visible = !!ghost && ghostOn && mode === 'ride' && q.time < ghost.time;
+  if (ghostBody.root.visible) {
+    ghostAt(ghost, q.time, G); place(ghostBody.root, G.s, G.d, -G.psi); ghostBody.update(G, dt, clock);
+    ghostBody.ghost.opacity = .6 * clamp((Math.hypot(G.s - q.s, G.d - q.d) - .8) / 3, .12, 1);   // fades when it would hide you
+  }
+  for (const c of cars) {
+    let m = carMeshes.get(c.id); if (!m) { m = makeCar(models.wagon, c.tint); carMeshes.set(c.id, m); scene.add(m); }
+    place(m, c.s, c.d, c.v < 0 ? Math.PI : 0);
+  }
+  for (const [id, m] of carMeshes) if (!cars.some(c => c.id === id)) { scene.remove(m); carMeshes.delete(id); }
+
+  // chase camera: low and close in a tuck, swings wide in a slide
+  const fast = clamp(q.v / 24, 0, 1), h = track.heading(q.s) - q.psi * .55, title = mode === 'title';
+  camYaw = snap ? h : damp(camYaw, h, 6, dt);
+  const tall = innerWidth < innerHeight, back = lerp(3.5, 3.0, fast) + q.slide * .35 + (tall ? .9 : 0), high = lerp(1.62, 1.18, q.tuck) - q.slide * .22, orbit = title ? -.62 + Math.sin(clock * .2) * .18 : -q.slide * q.slideDir * .16;
+  const r = rider.root.position; want.set(r.x - Math.sin(camYaw + orbit) * back, 0, r.z - Math.cos(camYaw + orbit) * back);
+  want.y = r.y + high + (title ? -.55 : track.grade(q.s) * back);
+  wantLook.set(r.x + Math.sin(camYaw) * (title ? 0 : 5), r.y + (title ? .85 : .92 - track.grade(q.s) * 5), r.z + Math.cos(camYaw) * (title ? 0 : 5));
+  const k = snap ? 1 : 1 - Math.exp(-14 * dt); camPos.lerp(want, 1); look.lerp(wantLook, k); if (snap) look.copy(wantLook); snap = false;
+  shake = Math.max(0, shake - dt * 2.2);
+  const j = shake * .10 + fast * fast * .006; camera.position.copy(camPos).add(want.set((Math.random() - .5) * j, (Math.random() - .5) * j, (Math.random() - .5) * j)); camera.lookAt(look);
+  camera.rotateZ(q.lean * .055);
+  fov = damp(fov, title ? 48 : lerp(60, 82, fast) + (tall ? 12 : 0), 4, dt); if (Math.abs(camera.fov - fov) > .01) { camera.fov = fov; camera.updateProjectionMatrix(); }
+  blurPass.uniforms.amount.value = damp(blurPass.uniforms.amount.value, mode === 'ride' ? fast * fast * (.15 + (q.boost > 0 ? .10 : 0)) : 0, 6, dt);
+  smoke(q, rider, dt); fadeSmoke(dt); world.update(clock, r); audio.update(q, mode !== 'ride');
+
+  $('mph').textContent = Math.round(q.v * MPH); $('time').textContent = clockText(q.time);
+  $('score').textContent = Math.round(q.score).toLocaleString(); $('run').textContent = q.slideRun > 1 ? `${Math.round(q.slideRun)} m  +${Math.round(q.slidePts)}` : '';
+  $('place').textContent = ordinal(placeOf(q, rivals)); $('of').textContent = `of ${rivals.length + 1}`;
+  $('combo').hidden = !q.chain; if (q.chain) { $('mult').textContent = `×${multiplier(q)}`; $('pot').textContent = Math.round(q.pot).toLocaleString(); $('fuse').style.transform = `scaleX(${clamp(q.hold / COMBO.hold, 0, 1)})`; }
+  $('draft').style.opacity = q.wake || q.boost > 0 ? 1 : 0; $('draft').firstElementChild.textContent = q.boost > 0 ? 'Boost' : q.charge >= 1 ? 'Pull out!' : 'Slipstream'; $('charge').style.transform = `scaleX(${q.boost > 0 ? q.boost / 1.7 : q.charge})`;
+  const split = ghost && ghostOn && !q.finished ? q.time - ghostTime(ghost, q.s) : null; $('split').textContent = split === null ? '' : `${split < 0 ? '−' : '+'}${Math.abs(split).toFixed(1)} ghost`; $('split').className = split < 0 ? 'up' : 'down';
+  if ((msgLeft -= dt) <= 0) $('msg').classList.remove('on');
+  drawMap(); composer.render(dt);
+}
+const mg = $('map').getContext('2d');
+function drawMap() {                           // the next stretch of road, heading up
+  mg.clearRect(0, 0, 120, 160); const [ox, oz] = track.plan(q.s, 0), h = track.heading(q.s), C = Math.cos(h), S = Math.sin(h);
+  const at = (s, d = 0) => { const [x, z] = track.plan(s, d), dx = x - ox, dz = z - oz; return [60 - (dx * C - dz * S) * .5, 140 - (dx * S + dz * C) * .5]; };
+  mg.beginPath(); for (let s = Math.max(0, q.s - 30); s < Math.min(track.length, q.s + 270); s += 6) mg.lineTo(...at(s));
+  mg.lineWidth = 3; mg.lineJoin = 'round'; mg.strokeStyle = 'rgba(255,255,255,.9)'; mg.stroke();
+  const dot = (s, d, c, r) => { if (s < q.s - 30 || s > q.s + 270) return; mg.fillStyle = c; mg.beginPath(); mg.arc(...at(s, d * 1.6), r, 0, 7); mg.fill(); };
+  if (ghostBody.root.visible) dot(G.s, G.d, '#7fdcff', 3.5);
+  for (const r of rivals) dot(r.s, r.d, '#ff6a4d', 3.5);
+  mg.fillStyle = '#ffb547'; mg.beginPath(); mg.arc(60, 140, 4.5, 0, 7); mg.fill();
+}
+
+let last = performance.now(), frames = 0, span = 0, before = 0, settled = false;
+// Slow machine: draw fewer pixels, then drop the glow. If that does not make it faster, the
+// limit is elsewhere (a phone in low power mode is capped at 30), so put the quality back.
+function tune(real) {
+  if (settled || mode !== 'ride' || real > .2) return;
+  span += real; if (++frames < 90) return;
+  const avg = span / frames; frames = span = 0;
+  if (before && avg > before.avg * .93) { ratio = before.ratio; bloom.enabled = true; settled = true; resize(); return; }
+  if (avg < 1 / 50) { before = 0; return; }
+  before = { avg, ratio };
+  if (ratio > .75) { ratio = Math.max(.75, ratio * .78); resize(); } else if (bloom.enabled) bloom.enabled = false; else settled = true;
+}
+function frame(now) {
+  requestAnimationFrame(frame);
+  const real = (now - last) / 1000, dt = Math.min(.05, real); last = now; clock += dt;
+  if (mode === 'ride' || mode === 'done') { acc += dt; while (acc >= DT) { tick(DT); acc -= DT; } }
+  if (mode === 'done') doneFor += dt;
+  draw(dt);
+  tune(real);
+}
+panel(); if (AUTO) begin();
+performance.mark('built'); draw(1 / 60); snap = true; performance.mark('drawn');
+$('loading').remove();
+requestAnimationFrame(frame);
+
+// For checking the game from outside: jump ahead without waiting for real time.
+window.game = {
+  get q() { return q; }, get rivals() { return rivals; }, get ghost() { return ghost; }, set ghost(g) { ghost = g; }, get rec() { return rec; }, cars, track, renderer, scene, camera, rider, get ratio() { return ratio; },
+  advance(secs) { for (let t = 0; t < secs; t += 1 / 60) { clock += 1 / 60; if (mode !== 'paused') { tick(DT); tick(DT); } if (secs - t < 1.2) rider.update(q, 1 / 60, clock); } snap = true; draw(1 / 60); return { s: q.s | 0, mph: q.v * MPH | 0, slide: q.slide, crashes: q.crashes }; },
+};
